@@ -1,0 +1,277 @@
+# Alde Compact 3020 HE - Truma iNet box emulation with an ESP32 (ESPHome)
+#
+# 1) Copy the folder "components/alde_inetbox" to /config/esphome/components/alde_inetbox
+# 2) First test:  emulate_inetbox: false  -> listen only, the original iNet box may stay connected
+# 3) Then:        emulate_inetbox: true   -> DISCONNECT the original iNet box, the ESP32 takes its place
+# LIN transceiver (TJA1021): slave configuration, NO 1 kOhm master pull-up (the Alde panel is the master).
+# Connect to the heater's TIN socket (X8A), where the iNet box would be plugged in.
+
+substitutions:
+  devicename: "alde-inetbox"
+
+esphome:
+  name: $devicename
+  friendly_name: Alde
+
+esp32:
+  variant: esp32
+  framework:
+    type: esp-idf
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [alde_inetbox]
+
+logger:
+  baud_rate: 0
+  level: DEBUG
+
+api:
+
+ota:
+  - platform: esphome
+    password: !secret esphome_ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: $devicename
+    password: !secret esphome_ap_password
+
+captive_portal:
+
+# ── LIN bus / iNet box ─────────────────────────────────────────────────────
+# No "uart:" block: the component drives UART2 of the ESP32 directly.
+alde_inetbox:
+  id: alde
+  tx_pin: 17
+  rx_pin: 16
+  emulate_inetbox: false   # set to true ONLY with the original iNet box disconnected
+
+# ── Controls ───────────────────────────────────────────────────────────────
+climate:
+  - platform: alde_inetbox
+    name: "Heating"
+    # HEAT = heating on (restores the last heat source used, otherwise gas)
+    # OFF  = gas and electric off (hot water unchanged)
+
+number:
+  - platform: template
+    name: "Target temperature"
+    icon: mdi:thermometer
+    min_value: 5
+    max_value: 30
+    step: 0.5
+    unit_of_measurement: "°C"
+    mode: box
+    update_interval: 2s
+    lambda: |-
+      float t = id(alde).get_target_temp();
+      if (std::isnan(t)) return {};
+      return t;
+    set_action:
+      - lambda: id(alde).set_target_temp(x);
+
+select:
+  - platform: template
+    name: "Hot water"
+    icon: mdi:water-boiler
+    options: ["Off", "Normal", "Boost"]
+    update_interval: 2s
+    lambda: |-
+      float t = id(alde).get_boiler_setpoint();
+      if (std::isnan(t)) return {};
+      if (t < 1.0f) return std::string("Off");
+      if (t < 57.0f) return std::string("Normal");
+      return std::string("Boost");
+    set_action:
+      - lambda: |-
+          std::string s(x.c_str(), x.size());
+          if (s == "Off") id(alde).set_water_mode(0);
+          else if (s == "Normal") id(alde).set_water_mode(1);
+          else id(alde).set_water_mode(2);
+
+  - platform: template
+    name: "Electric heating"
+    icon: mdi:flash
+    options: ["Off", "1 kW", "2 kW", "3 kW"]
+    update_interval: 2s
+    lambda: |-
+      float w = id(alde).get_electric_power();
+      if (std::isnan(w)) return {};
+      int kw = (int) lroundf(w / 1000.0f);
+      if (kw <= 0) return std::string("Off");
+      if (kw > 3) kw = 3;
+      return std::to_string(kw) + std::string(" kW");
+    set_action:
+      - lambda: |-
+          std::string s(x.c_str(), x.size());
+          int kw = 0;
+          if (s == "1 kW") kw = 1;
+          else if (s == "2 kW") kw = 2;
+          else if (s == "3 kW") kw = 3;
+          int m = id(alde).get_mode();
+          bool gas = (m == 0x01 || m == 0x04);
+          id(alde).set_energy(gas, kw);
+
+  - platform: template
+    name: "Heat source priority"
+    icon: mdi:swap-horizontal
+    options: ["Electric", "Gas"]
+    update_interval: 2s
+    lambda: |-
+      int p = id(alde).get_priority();
+      if (p < 0) return {};
+      return std::string(p == 1 ? "Gas" : "Electric");
+    set_action:
+      - lambda: |-
+          std::string s(x.c_str(), x.size());
+          id(alde).set_priority(s == "Gas");
+
+switch:
+  - platform: template
+    name: "Power"
+    icon: mdi:power
+    lambda: return id(alde).get_on();
+    turn_on_action:
+      - lambda: id(alde).set_on(true);
+    turn_off_action:
+      - lambda: id(alde).set_on(false);
+
+  - platform: template
+    name: "Gas heating"
+    icon: mdi:fire
+    lambda: |-
+      int m = id(alde).get_mode();
+      if (m == 0xFF) return {};
+      return (m == 0x01 || m == 0x04);
+    turn_on_action:
+      - lambda: |-
+          float w = id(alde).get_electric_power();
+          int kw = std::isnan(w) ? 0 : (int) lroundf(w / 1000.0f);
+          id(alde).set_energy(true, kw);
+    turn_off_action:
+      - lambda: |-
+          float w = id(alde).get_electric_power();
+          int kw = std::isnan(w) ? 0 : (int) lroundf(w / 1000.0f);
+          id(alde).set_energy(false, kw);
+
+# ── Sensors ────────────────────────────────────────────────────────────────
+sensor:
+  - platform: template
+    name: "Room temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: return id(alde).get_room_temp();
+
+  - platform: template
+    name: "Heater temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: return id(alde).get_heater_temp();
+
+  - platform: template
+    name: "Hot water temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: return id(alde).get_water_temp();
+
+  - platform: template
+    name: "PCB temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    update_interval: 30s
+    lambda: return id(alde).get_pcb_temp();
+
+  - platform: template
+    name: "Electric power"
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: return id(alde).get_electric_power();
+
+  - platform: template
+    name: "Burner fan speed"
+    unit_of_measurement: "RPM"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: return id(alde).get_fan_rpm();
+
+  - platform: template
+    name: "Battery voltage"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: return id(alde).get_battery_voltage();
+
+text_sensor:
+  - platform: template
+    name: "Room sensor in use"
+    icon: mdi:thermometer-lines
+    update_interval: 10s
+    lambda: |-
+      int s = id(alde).get_sensor_in_use();
+      if (s < 0) return {};
+      return std::string(s == 1 ? "Sensor 1 (Sofa)" : "Sensor 2 (Bed)");
+
+  - platform: template
+    name: "Zone"
+    icon: mdi:weather-night
+    update_interval: 10s
+    lambda: |-
+      int z = id(alde).get_day_zone();
+      if (z < 0) return {};
+      return std::string(z == 1 ? "Day" : "Night");
+
+  - platform: template
+    name: "Room sensors connected"
+    icon: mdi:thermometer-plus
+    entity_category: diagnostic
+    update_interval: 30s
+    lambda: |-
+      int m = id(alde).get_sensors_mask();
+      if (m < 0) return {};
+      switch (m & 0x03) {
+        case 0x03: return std::string("Sensor 1 and 2");
+        case 0x01: return std::string("Sensor 1 only");
+        case 0x02: return std::string("Sensor 2 only");
+        default: return std::string("None");
+      }
+
+binary_sensor:
+  - platform: template
+    name: "LIN bus active"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: return id(alde).is_bus_active();
+
+  - platform: template
+    name: "Panel connected to iNet"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: return id(alde).is_panel_connected();
+
+  - platform: template
+    name: "Command pending"
+    entity_category: diagnostic
+    lambda: return id(alde).is_command_pending();

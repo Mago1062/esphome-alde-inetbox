@@ -1,0 +1,4 @@
+*.txt -text
+*.brd -text
+*.sch -text
+*.lbr -text

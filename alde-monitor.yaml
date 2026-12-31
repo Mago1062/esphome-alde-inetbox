@@ -1,0 +1,312 @@
+# Alde Compact 3020 HE - read-only LIN bus monitor (9600 baud)
+# Standalone YAML, no external component needed: useful for reverse engineering.
+# The ESP32 NEVER transmits: it only listens to the traffic between the iNet-ready panel and the heater.
+# It can stay connected together with the original iNet box (e.g. on its second TIN socket).
+# Every frame that changes is logged as "ID 0xNN changed: ..." -> change a setting and see which bytes move.
+# LIN transceiver (TJA1021): slave configuration, NO 1 kOhm master pull-up.
+
+substitutions:
+  devicename: "alde-monitor"
+
+esphome:
+  name: $devicename
+  friendly_name: Alde monitor
+
+esp32:
+  variant: esp32
+  framework:
+    type: esp-idf
+
+logger:
+  baud_rate: 0
+  level: DEBUG
+
+api:
+
+ota:
+  - platform: esphome
+    password: !secret esphome_ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: $devicename
+    password: !secret esphome_ap_password
+
+captive_portal:
+
+globals:
+  - id: lin_last_frame
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+# ── UART LIN ──────────────────────────────────────────────────────────────
+# tx_pin is only defined to keep the transceiver TXD high (recessive):
+# the code below never writes to the UART.
+uart:
+  - id: lin_uart_bus
+    tx_pin: GPIO17
+    rx_pin: GPIO16
+    baud_rate: 9600
+    data_bits: 8
+    parity: NONE
+    stop_bits: 1
+    rx_buffer_size: 1024
+
+# ── LIN decoding ──────────────────────────────────────────────────────────
+interval:
+  - interval: 10ms
+    then:
+      - lambda: |-
+          static std::vector<uint8_t> buf;
+          static uint8_t last[64][8];
+          static bool seen[64] = {false};
+
+          // 1) read all available bytes
+          uint8_t b;
+          while (id(lin_uart_bus).available()) {
+            if (!id(lin_uart_bus).read_byte(&b)) break;
+            buf.push_back(b);
+          }
+
+          // 2) helpers
+          auto pid_ok = [](uint8_t pid) -> bool {
+            uint8_t i6 = pid & 0x3F;
+            uint8_t p0 = ((i6 >> 0) ^ (i6 >> 1) ^ (i6 >> 2) ^ (i6 >> 4)) & 1;
+            uint8_t p1 = (~((i6 >> 1) ^ (i6 >> 3) ^ (i6 >> 4) ^ (i6 >> 5))) & 1;
+            return pid == (uint8_t)(i6 | (p0 << 6) | (p1 << 7));
+          };
+          auto cks = [](const uint8_t *d, int n, uint16_t start) -> uint8_t {
+            uint16_t s = start;
+            for (int k = 0; k < n; k++) { s += d[k]; if (s > 0xFF) s -= 0xFF; }
+            return (uint8_t)(~s & 0xFF);
+          };
+          // Kelvin x10 little-endian -> °C (offset 273.0)
+          auto k2c = [](uint8_t lo, uint8_t hi) -> float {
+            return (float)((uint16_t)lo | ((uint16_t)hi << 8)) / 10.0f - 273.0f;
+          };
+          auto hex8 = [](const uint8_t *d) -> std::string {
+            char t[32];
+            snprintf(t, sizeof(t), "%02X %02X %02X %02X %02X %02X %02X %02X",
+                     d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+            return std::string(t);
+          };
+
+          // 3) find frames: 0x55 (sync) + valid PID + 8 data bytes + checksum
+          size_t i = 0;
+          while (buf.size() >= i + 11) {
+            if (buf[i] == 0x55 && pid_ok(buf[i + 1])) {
+              uint8_t pid = buf[i + 1];
+              uint8_t fid = pid & 0x3F;
+              const uint8_t *d = &buf[i + 2];
+              uint8_t c = buf[i + 10];
+              bool ok = (c == cks(d, 8, pid)) || (c == cks(d, 8, 0));
+              if (ok) {
+                id(lin_last_frame) = millis();
+                bool changed;
+                if (fid == 0x16 && seen[fid]) {
+                  // byte 6 of ID 16 changes all the time: ignore it in the comparison
+                  changed = memcmp(last[fid], d, 6) != 0 || last[fid][7] != d[7];
+                } else {
+                  changed = !seen[fid] || memcmp(last[fid], d, 8) != 0;
+                }
+                if (changed) {
+                  memcpy(last[fid], d, 8);
+                  seen[fid] = true;
+                  if (fid == 0x3C || fid == 0x3D) {
+                    // NAD 0x03 = iNet box: these are the interesting messages (commands/status)
+                    // other diagnostic traffic (device search, NAD 01 heater) only at VERBOSE level
+                    if (d[0] == 0x03) {
+                      ESP_LOGI("alde", "iNet ID 0x%02X: %s", fid, hex8(d).c_str());
+                    } else {
+                      ESP_LOGV("alde", "ID 0x%02X (diag): %s", fid, hex8(d).c_str());
+                    }
+                  } else {
+                    ESP_LOGI("alde", "ID 0x%02X changed: %s", fid, hex8(d).c_str());
+                  }
+                  switch (fid) {
+                    case 0x03:  // target room temperature
+                      id(alde_target_temp).publish_state(k2c(d[0], d[1]));
+                      break;
+                    case 0x04: {  // hot water
+                      float t = k2c(d[0], d[1]);
+                      id(alde_boiler_setpoint).publish_state(t);
+                      std::string s = (t < 1.0f) ? "Off" : (t < 57.0f ? "Normal (50 °C)" : "Boost (65 °C)");
+                      id(alde_boiler_mode).publish_state(s);
+                      break;
+                    }
+                    case 0x05: {  // mode
+                      std::string s;
+                      switch (d[0]) {
+                        case 0x00: s = "Off"; break;
+                        case 0x01: s = "Gas"; break;
+                        case 0x02: s = "Electric"; break;
+                        case 0x04: s = "Gas + Electric"; break;
+                        default: {
+                          char t[24]; snprintf(t, sizeof(t), "Unknown (0x%02X)", d[0]);
+                          s = t;
+                        }
+                      }
+                      id(alde_mode).publish_state(s);
+                      id(alde_battery_voltage).publish_state(d[2] / 10.0f);  // e.g. 0x90 = 14.4 V
+                      id(alde_raw_05).publish_state(hex8(d));
+                      break;
+                    }
+                    case 0x06:  // electric power in W
+                      id(alde_electric_power).publish_state((float)((uint16_t)d[0] | ((uint16_t)d[1] << 8)));
+                      break;
+                    case 0x07:  // current room temperature
+                      id(alde_room_temp).publish_state(k2c(d[0], d[1]));
+                      break;
+                    case 0x13:
+                      id(alde_temp_13).publish_state(k2c(d[0], d[1]));
+                      break;
+                    case 0x15:  // byte 4-5: probably mains voltage x10
+                      id(alde_mains_voltage).publish_state((float)((uint16_t)d[4] | ((uint16_t)d[5] << 8)) / 10.0f);
+                      break;
+                    case 0x16:  // status Alde -> panel
+                      id(alde_temp_16).publish_state(k2c(d[4], d[5]));
+                      id(alde_raw_16).publish_state(hex8(d));
+                      break;
+                    case 0x1B:
+                      id(alde_temp_1b).publish_state(k2c(d[0], d[1]));
+                      id(alde_fan_raw).publish_state((float)d[6] * 32.0f);  // burner fan: byte x 32 = RPM
+                      id(alde_raw_1b).publish_state(hex8(d));
+                      break;
+                    default:
+                      break;
+                  }
+                }
+                i += 11;
+                continue;
+              }
+            }
+            i++;
+          }
+
+          // 4) drop the parsed bytes, limit the buffer size
+          if (i > 0) buf.erase(buf.begin(), buf.begin() + i);
+          if (buf.size() > 256) buf.erase(buf.begin(), buf.end() - 11);
+
+
+# ── Alde sensors ──────────────────────────────────────────────────────────
+sensor:
+  - platform: template
+    id: alde_target_temp
+    name: "Alde target temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: alde_room_temp
+    name: "Alde room temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: alde_boiler_setpoint
+    name: "Alde boiler setpoint"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    id: alde_electric_power
+    name: "Alde electric power"
+    unit_of_measurement: "W"
+    device_class: power
+    accuracy_decimals: 0
+    update_interval: never
+
+  # Values whose meaning is less certain
+  - platform: template
+    id: alde_temp_13
+    name: "Alde PCB temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: alde_temp_16
+    name: "Alde hot water temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: alde_temp_1b
+    name: "Alde heater temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: alde_fan_raw
+    name: "Alde burner fan speed"
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    id: alde_battery_voltage
+    name: "Alde battery voltage"
+    unit_of_measurement: "V"
+    device_class: voltage
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: alde_mains_voltage
+    name: "Alde mains voltage (unconfirmed)"
+    unit_of_measurement: "V"
+    device_class: voltage
+    accuracy_decimals: 1
+    update_interval: never
+
+
+text_sensor:
+  - platform: template
+    id: alde_mode
+    name: "Alde mode"
+    update_interval: never
+
+  - platform: template
+    id: alde_boiler_mode
+    name: "Alde hot water"
+    update_interval: never
+
+  # Raw frames, useful for reverse engineering
+  - platform: template
+    id: alde_raw_05
+    name: "Alde raw ID05"
+    entity_category: diagnostic
+    update_interval: never
+
+  - platform: template
+    id: alde_raw_16
+    name: "Alde raw ID16"
+    entity_category: diagnostic
+    update_interval: never
+
+  - platform: template
+    id: alde_raw_1b
+    name: "Alde raw ID1B"
+    entity_category: diagnostic
+    update_interval: never
+
+binary_sensor:
+  - platform: template
+    name: "Alde LIN bus active"
+    device_class: connectivity
+    lambda: |-
+      return (millis() - id(lin_last_frame)) < 5000;

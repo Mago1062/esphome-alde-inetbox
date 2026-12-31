@@ -1,0 +1,45 @@
+# Alde iNet box for the Ver 1.2 PCB: the base configuration plus the two optional connectors
+#   J5 "flow" = water flow sensor (GPIO25)
+#   J4 "temp" = DS18B20 temperature sensor (GPIO4, needs R3)
+# Without these sensors use alde-inetbox.yaml: the heater functions are the same.
+
+packages:
+  base: !include alde-inetbox.yaml
+
+one_wire:
+  - platform: gpio
+    pin: GPIO4
+
+button:
+  - platform: template
+    name: "Reset total water"
+    on_press:
+      - pulse_counter.set_total_pulses:
+          id: flowrate
+          value: 0
+
+sensor:
+  # Flow sensor with F(Hz) = 7.5 * Q(L/min), i.e. 450 pulses per litre (FL-408). Adjust for other sensors.
+  - platform: pulse_counter
+    name: "Water flow"
+    id: flowrate
+    pin:
+      number: GPIO25
+      mode:
+        input: true
+        pulldown: true
+    update_interval: 1s
+    unit_of_measurement: "L/min"
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.002222  # pulses/min / 450
+    total:
+      name: "Total water"
+      unit_of_measurement: "L"
+      accuracy_decimals: 1
+      filters:
+        - multiply: 0.002222  # 1 / 450
+
+  - platform: dallas_temp    # with more than one DS18B20 on the bus, add "address:"
+    name: "Outdoor temperature"
+    update_interval: 10s
