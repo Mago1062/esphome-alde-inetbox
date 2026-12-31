@@ -67,6 +67,10 @@ Viewed from the top, latch down, pins counted from the right. Both heater socket
 | 5 | yellow | **+12 V** (panel supply) | ~0.8 V (no supply) | **12 V** |
 | 6 | – | not connected | – | – |
 
+![RJ12 plug with LIN and GND marked](docs/images/rj12-pinout.jpg)
+
+*LIN and GND on the RJ12 plug. The photo shows the contact side, with the latch behind and the cable at the top. Counted from the left, GND is contact 2 and LIN is contact 4, as in the table; counted from the right they are 5 and 3, the numbers used in the PCB schematic. Photo: [inetbox.py](https://github.com/danielfett/inetbox.py/blob/master/docs/pinout.jpg) by Daniel Fett, GPL-3.0.*
+
 The ~0.8 V on red/yellow at the TIN socket is a floating/leakage reading, not a usable supply. Use only GND and LIN. If you build a pass-through board with two RJ12 sockets, route pins 3 and 5 straight through without connecting them to anything: plugged into the PANEL socket, pin 5 carries 12 V.
 
 ## Installation
@@ -131,6 +135,7 @@ A standalone configuration that only **listens** to the bus and decodes the cycl
 ## Credits
 
 - Protocol background: [WomoLIN](https://github.com/muccc/WomoLIN), [inetbox.py](https://github.com/danielfett/inetbox.py), [inetbox2mqtt](https://github.com/mc0110/inetbox2mqtt), [esphome-truma_inetbox](https://github.com/Fabian-Schmidt/esphome-truma_inetbox) and the community "Truma and CI LIN decoder" spreadsheet.
+- RJ12 plug photo: Daniel Fett, [inetbox.py](https://github.com/danielfett/inetbox.py) (GPL-3.0).
 - PCB connector footprints: Würth Elektronik libraries.
 - Developed by Marco ([gozzoli.ch](https://www.gozzoli.ch)) with the help of Claude.
 
